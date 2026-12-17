@@ -1,0 +1,41 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: milo-controller-manager
+spec:
+  replicas: 1
+  template:
+    spec:
+      serviceAccountName: milo-controller-manager
+      # The token reaches the host cluster (ProjectControlPlane objects only,
+      # see rbac.yaml); everything else goes to the Milo apiserver.
+      automountServiceAccountToken: true
+      containers:
+        - name: milo-controller-manager
+          env:
+            - name: LOG_LEVEL
+              value: "2"
+            - name: CONTROL_PLANE_SCOPE
+              value: "core"
+            - name: KUBECONFIG
+              value: /etc/kubernetes/config/kubeconfig
+          volumeMounts:
+            - name: kubeconfig
+              mountPath: /etc/kubernetes/config
+              readOnly: true
+            - name: admin-token
+              mountPath: /etc/milo-admin
+              readOnly: true
+            - name: webhook-certs
+              mountPath: /etc/kubernetes/pki/webhook
+              readOnly: true
+      volumes:
+        - name: kubeconfig
+          configMap:
+            name: milo-controller-manager-kubeconfig
+        - name: admin-token
+          secret:
+            secretName: milo-admin-token
+        - name: webhook-certs
+          secret:
+            secretName: milo-controller-manager-tls

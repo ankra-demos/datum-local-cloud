@@ -1,0 +1,114 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: milo-apiserver
+spec:
+  template:
+    spec:
+      initContainers:
+        # The apiserver's static token file is built from the generated admin
+        # token at start, so the token itself only ever lives in a Secret.
+        - name: static-tokens
+          image: docker.io/library/busybox:1.37.0
+          command:
+            - sh
+            - -c
+            - |
+              set -eu
+              umask 077
+              printf '%s,admin,admin,"system:masters"\n' "$(cat /etc/milo-admin/admin-token)" > /etc/kubernetes/auth/tokens.csv
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: admin-token
+              mountPath: /etc/milo-admin
+              readOnly: true
+            - name: auth-tokens
+              mountPath: /etc/kubernetes/auth
+      containers:
+        - name: milo-apiserver
+          env:
+            - name: LOG_LEVEL
+              value: "2"
+            - name: ETCD_SERVERS
+              value: "https://etcd.milo-system.svc.cluster.local:2379"
+            - name: ETCD_CAFILE
+              value: /etc/kubernetes/pki/etcd/ca.crt
+            - name: ETCD_CERTFILE
+              value: /etc/kubernetes/pki/etcd/tls.crt
+            - name: ETCD_KEYFILE
+              value: /etc/kubernetes/pki/etcd/tls.key
+            - name: AUTHORIZATION_MODE
+              value: "RBAC"
+            - name: AUTHORIZATION_WEBHOOK_CONFIG_FILE
+              value: ""
+            - name: AUTHENTICATION_WEBHOOK_CONFIG_FILE
+              value: ""
+            # Zitadel access tokens (JWT) are validated here: see
+            # stacks/dlc-milo/manifests/milo-authentication.yaml.
+            - name: AUTHENTICATION_CONFIG
+              value: /etc/kubernetes/authn/authentication-config.yaml
+            - name: TOKEN_AUTH_FILE
+              value: /etc/kubernetes/auth/tokens.csv
+            # No client-certificate authentication: the serving CA is shared
+            # with the portal for trust, so it must not also grant identity.
+            - name: CLIENT_CA_FILE
+              value: ""
+            - name: SERVICE_ACCOUNT_KEY_FILE
+              value: /etc/kubernetes/pki/apiserver/ca.crt
+            - name: TRACING_CONFIG_FILE
+              value: ""
+            # No audit sink in phase 1; these two only need to parse.
+            - name: AUDIT_WEBHOOK_MODE
+              value: "batch"
+            - name: AUDIT_WEBHOOK_INITIAL_BACKOFF
+              value: "10s"
+            # The controller-manager webhooks are served by a certificate of the
+            # Milo serving CA; Go adds every file here to the system roots.
+            - name: SSL_CERT_DIR
+              value: /etc/certs/ssl
+          volumeMounts:
+            - name: auth-tokens
+              mountPath: /etc/kubernetes/auth
+              readOnly: true
+            - name: authn-config
+              mountPath: /etc/kubernetes/authn
+              readOnly: true
+            - name: tls-certs
+              mountPath: /etc/kubernetes/pki/apiserver
+              readOnly: true
+            - name: etcd-client
+              mountPath: /etc/kubernetes/pki/etcd
+              readOnly: true
+            - name: serving-ca
+              mountPath: /etc/certs/ssl
+              readOnly: true
+      volumes:
+        - name: admin-token
+          secret:
+            secretName: milo-admin-token
+        - name: auth-tokens
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: authn-config
+          configMap:
+            name: milo-authentication-config
+        - name: tls-certs
+          secret:
+            secretName: milo-apiserver-tls
+        - name: etcd-client
+          secret:
+            secretName: milo-etcd-client-tls
+        - name: serving-ca
+          secret:
+            secretName: milo-apiserver-tls
+            items:
+              - key: ca.crt
+                path: milo-serving-ca.crt

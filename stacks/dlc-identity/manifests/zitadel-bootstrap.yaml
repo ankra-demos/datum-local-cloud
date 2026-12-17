@@ -1,0 +1,248 @@
+# Configures the Zitadel instance for the Datum cloud portal, through
+# Zitadel's API as the iam-admin machine user the chart's setup job created:
+#
+#   project "datum-cloud" with the OIDC application "cloud-portal"
+#     (public client, PKCE, JWT access tokens, refresh tokens)
+#   human user "demo" with a verified email and the generated password
+#   the IAM_LOGIN_CLIENT role for iam-admin (used by the login-proof Job)
+#
+# It records the ids it ended up with in the ConfigMap zitadel-bootstrap-result
+# (none of them is secret). Safe to run again; it converges instead of
+# duplicating. Change the Job's name (zitadel-bootstrap-vN) when its spec
+# changes: a Job's pod template cannot be updated in place.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: zitadel-bootstrap
+  namespace: zitadel
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: zitadel-bootstrap
+  namespace: zitadel
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["zitadel-bootstrap-result"]
+    verbs: ["get", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: zitadel-bootstrap
+  namespace: zitadel
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: zitadel-bootstrap
+subjects:
+  - kind: ServiceAccount
+    name: zitadel-bootstrap
+    namespace: zitadel
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: zitadel-bootstrap
+  namespace: zitadel
+data:
+  bootstrap.sh: |
+    #!/bin/sh
+    set -eu
+    API=http://zitadel.zitadel.svc.cluster.local:8080
+    HOST="auth.${DOMAIN}"
+    PORTAL="https://cloud-portal.${DOMAIN}"
+    umask 077
+    printf 'Authorization: Bearer %s\n' "$(cat /zitadel/pat/pat)" > /tmp/authorization
+
+    # Zitadel picks the instance from the Host header; TLS ends at Traefik.
+    z() {
+      method="$1"; path="$2"; body="${3:-}"
+      if [ -n "$body" ]; then
+        # The body goes through stdin: it may carry a password, and argv is
+        # visible in the process list.
+        printf '%s' "$body" | curl -sS -X "$method" "$API$path" -H "Host: $HOST" \
+          -H "X-Forwarded-Proto: https" -H @/tmp/authorization \
+          -H "Content-Type: application/json" --data-binary @-
+      else
+        curl -sS -X "$method" "$API$path" -H "Host: $HOST" -H "X-Forwarded-Proto: https" \
+          -H @/tmp/authorization
+      fi
+    }
+    fail_unless() {
+      # fail_unless <json> <jq expression that must be non-empty>
+      value="$(printf '%s' "$1" | jq -r "$2 // empty")"
+      if [ -z "$value" ]; then echo "unexpected answer: $1" >&2; exit 1; fi
+      printf '%s' "$value"
+    }
+
+    echo "waiting for Zitadel"
+    until curl -fsS "$API/debug/ready" -H "Host: $HOST" >/dev/null 2>&1; do sleep 5; done
+
+    ORG_ID="$(fail_unless "$(z GET /management/v1/orgs/me)" .org.id)"
+    echo "organization $ORG_ID"
+
+    # iam-admin also acts as a login client (the role Zitadel's login UI
+    # holds), so the login-proof Job can complete a sign-in the way that UI
+    # does: a password-checked session linked to the OIDC auth request.
+    SELF_ID="$(fail_unless "$(z GET /auth/v1/users/me)" .user.id)"
+    MEMBER="$(z PUT "/admin/v1/members/$SELF_ID" '{"roles":["IAM_OWNER","IAM_LOGIN_CLIENT"]}')"
+    if printf '%s' "$MEMBER" | jq -e '.code? // empty' >/dev/null 2>&1 \
+      && ! printf '%s' "$MEMBER" | grep -q "No changes"; then
+      echo "setting the instance roles of iam-admin failed: $MEMBER" >&2; exit 1
+    fi
+    echo "iam-admin holds IAM_OWNER and IAM_LOGIN_CLIENT"
+
+    PROJECT_ID="$(z POST /management/v1/projects/_search \
+      '{"queries":[{"nameQuery":{"name":"datum-cloud","method":"TEXT_QUERY_METHOD_EQUALS"}}]}' \
+      | jq -r '.result[0].id // empty')"
+    if [ -z "$PROJECT_ID" ]; then
+      PROJECT_ID="$(fail_unless "$(z POST /management/v1/projects '{"name":"datum-cloud"}')" .id)"
+      echo "created project $PROJECT_ID"
+    fi
+
+    OIDC_CONFIG="$(jq -nc --arg portal "$PORTAL" '{
+      redirectUris: [($portal + "/auth/callback")],
+      postLogoutRedirectUris: [($portal + "/login")],
+      responseTypes: ["OIDC_RESPONSE_TYPE_CODE"],
+      grantTypes: ["OIDC_GRANT_TYPE_AUTHORIZATION_CODE", "OIDC_GRANT_TYPE_REFRESH_TOKEN"],
+      appType: "OIDC_APP_TYPE_WEB",
+      authMethodType: "OIDC_AUTH_METHOD_TYPE_NONE",
+      accessTokenType: "OIDC_TOKEN_TYPE_JWT",
+      accessTokenRoleAssertion: false,
+      idTokenRoleAssertion: false,
+      idTokenUserinfoAssertion: true,
+      devMode: false
+    }')"
+    APPS="$(z POST "/management/v1/projects/$PROJECT_ID/apps/_search" \
+      '{"queries":[{"nameQuery":{"name":"cloud-portal","method":"TEXT_QUERY_METHOD_EQUALS"}}]}')"
+    APP_ID="$(printf '%s' "$APPS" | jq -r '.result[0].id // empty')"
+    CLIENT_ID="$(printf '%s' "$APPS" | jq -r '.result[0].oidcConfig.clientId // empty')"
+    if [ -z "$APP_ID" ]; then
+      CREATED="$(z POST "/management/v1/projects/$PROJECT_ID/apps/oidc" \
+        "$(printf '%s' "$OIDC_CONFIG" | jq -c '. + {name: "cloud-portal"}')")"
+      APP_ID="$(fail_unless "$CREATED" .appId)"
+      CLIENT_ID="$(fail_unless "$CREATED" .clientId)"
+      echo "created application $APP_ID"
+    else
+      UPDATED="$(z PUT "/management/v1/projects/$PROJECT_ID/apps/$APP_ID/oidc_config" "$OIDC_CONFIG")"
+      if printf '%s' "$UPDATED" | jq -e '.code? // empty' >/dev/null 2>&1 \
+        && ! printf '%s' "$UPDATED" | grep -q "No changes"; then
+        echo "updating the application failed: $UPDATED" >&2; exit 1
+      fi
+      echo "application $APP_ID is up to date"
+    fi
+
+    PASSWORD_FILE=/zitadel/credentials/demo-password
+    USER_ID="$(z POST /v2/users \
+      "$(jq -nc --arg u "$DEMO_USERNAME" '{queries:[{userNameQuery:{userName:$u, method:"TEXT_QUERY_METHOD_EQUALS"}}]}')" \
+      | jq -r '.result[0].userId // empty')"
+    if [ -z "$USER_ID" ]; then
+      USER_ID="$(fail_unless "$(z POST /v2/users/human "$(jq -nc \
+        --arg u "$DEMO_USERNAME" --arg e "$DEMO_EMAIL" --arg o "$ORG_ID" --rawfile p "$PASSWORD_FILE" '{
+          username: $u,
+          organization: {orgId: $o},
+          profile: {givenName: "Demo", familyName: "User"},
+          email: {email: $e, isVerified: true},
+          password: {password: ($p | rtrimstr("\n")), changeRequired: false}
+        }')")" .userId)"
+      echo "created user $DEMO_USERNAME ($USER_ID)"
+    else
+      # Keeps the user's password equal to the Ankra secret after a rotation.
+      fail_unless "$(z POST "/v2/users/$USER_ID/password" "$(jq -nc --rawfile p "$PASSWORD_FILE" \
+        '{newPassword: {password: ($p | rtrimstr("\n")), changeRequired: false}}')")" .details.changeDate >/dev/null
+      echo "user $DEMO_USERNAME ($USER_ID) has the current password"
+    fi
+
+    kubectl create configmap zitadel-bootstrap-result --namespace zitadel \
+      --from-literal=issuer="https://$HOST" \
+      --from-literal=organizationId="$ORG_ID" \
+      --from-literal=projectId="$PROJECT_ID" \
+      --from-literal=applicationId="$APP_ID" \
+      --from-literal=clientId="$CLIENT_ID" \
+      --from-literal=demoUserId="$USER_ID" \
+      --from-literal=demoUsername="$DEMO_USERNAME" \
+      --from-literal=demoEmail="$DEMO_EMAIL" \
+      --dry-run=client -o yaml | kubectl apply -f -
+    echo "issuer=https://$HOST projectId=$PROJECT_ID clientId=$CLIENT_ID demoUserId=$USER_ID"
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: zitadel-bootstrap-v2
+  namespace: zitadel
+  labels:
+    app.kubernetes.io/name: zitadel-bootstrap
+    app.kubernetes.io/part-of: datum-local-cloud
+spec:
+  backoffLimit: 10
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: zitadel-bootstrap
+    spec:
+      restartPolicy: OnFailure
+      serviceAccountName: zitadel-bootstrap
+      automountServiceAccountToken: true
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: bootstrap
+          image: docker.io/alpine/k8s:1.37.4
+          command: ["sh", "/scripts/bootstrap.sh"]
+          env:
+            - name: HOME
+              value: /tmp
+            - name: DOMAIN
+              value: "${{ ankra.dlc_domain }}"
+            - name: DEMO_USERNAME
+              value: demo
+            - name: DEMO_EMAIL
+              value: "demo@datum-local.example"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+              readOnly: true
+            - name: pat
+              mountPath: /zitadel/pat
+              readOnly: true
+            - name: credentials
+              mountPath: /zitadel/credentials
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: scripts
+          configMap:
+            name: zitadel-bootstrap
+        - name: pat
+          secret:
+            secretName: iam-admin-pat
+        - name: credentials
+          secret:
+            secretName: zitadel-bootstrap-credentials
+            items:
+              - key: demo-password
+                path: demo-password
+        - name: tmp
+          emptyDir: {}

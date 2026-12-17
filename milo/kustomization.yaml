@@ -1,0 +1,19 @@
+# Renders the Milo apiserver and controller-manager for the Datum local cloud
+# from upstream milo-os/milo at a pinned tag. hack/render.sh writes the result
+# to stacks/dlc-milo/manifests/milo-control-plane.yaml, which Ankra deploys.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: milo-system
+
+resources:
+  - https://github.com/milo-os/milo//config/apiserver?ref=v0.43.0
+  - https://github.com/milo-os/milo//config/controller-manager/base?ref=v0.43.0
+  - rbac.yaml
+
+patches:
+  - path: patches/apiserver.yaml
+  - path: patches/controller-manager.yaml
+
+images:
+  - name: ghcr.io/milo-os/milo
+    newTag: v0.43.0

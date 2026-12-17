@@ -1,0 +1,252 @@
+# Seeds Milo with what the cloud portal needs to show something: the demo user
+# (named after its Zitadel user id), its platform access, an organization with
+# the user as a member, and a project in that organization.
+#
+# The Job talks to the Milo apiserver only (never the host cluster's), as the
+# Milo admin, and is safe to run again. Change the Job's name (milo-seed-vN)
+# when its spec changes: a Job's pod template cannot be updated in place.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: milo-seed
+  namespace: milo-system
+data:
+  demo.yaml: |
+    apiVersion: v1
+    kind: Namespace
+    metadata:
+      name: milo-system
+    ---
+    # The static admin token's user. Milo's project webhook looks the creator
+    # of a project up as a User, so the seed's own identity needs one.
+    apiVersion: iam.miloapis.com/v1alpha1
+    kind: User
+    metadata:
+      name: admin
+    spec:
+      email: admin@milo.datum-local.example
+      givenName: Milo
+      familyName: Admin
+    ---
+    apiVersion: iam.miloapis.com/v1alpha1
+    kind: User
+    metadata:
+      name: "${{ ankra.dlc_demo_user_id }}"
+      annotations:
+        onboarding/completedAt: "2026-12-17T00:00:00Z"
+    spec:
+      email: "${{ ankra.dlc_demo_user_email }}"
+      givenName: Demo
+      familyName: User
+    ---
+    apiVersion: iam.miloapis.com/v1alpha1
+    kind: PlatformAccess
+    metadata:
+      name: "${{ ankra.dlc_demo_user_id }}"
+    spec:
+      userRef:
+        name: "${{ ankra.dlc_demo_user_id }}"
+      state: Approved
+      reason: Datum local cloud demo user
+    ---
+    # Phase 1 authorizes with Kubernetes RBAC (Datum runs an OpenFGA webhook
+    # instead). Members of this binding read the platform's users,
+    # organizations and projects and manage organizations and projects.
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: ClusterRole
+    metadata:
+      name: datum-local-cloud:member
+    rules:
+      - apiGroups: ["iam.miloapis.com"]
+        resources: ["users", "userpreferences", "userinvitations", "platformaccesses"]
+        verbs: ["get", "list", "watch"]
+      - apiGroups: ["iam.miloapis.com"]
+        resources: ["users"]
+        verbs: ["update", "patch"]
+      - apiGroups: ["resourcemanager.miloapis.com"]
+        resources: ["organizations", "organizationmemberships", "projects"]
+        verbs: ["get", "list", "watch", "create", "update", "patch"]
+      - apiGroups: ["identity.miloapis.com", "notification.miloapis.com", "quota.miloapis.com"]
+        resources: ["*"]
+        verbs: ["get", "list", "watch"]
+    ---
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: ClusterRoleBinding
+    metadata:
+      name: datum-local-cloud:member:demo
+    roleRef:
+      apiGroup: rbac.authorization.k8s.io
+      kind: ClusterRole
+      name: datum-local-cloud:member
+    subjects:
+      - apiGroup: rbac.authorization.k8s.io
+        kind: User
+        name: "${{ ankra.dlc_demo_user_id }}"
+    ---
+    apiVersion: resourcemanager.miloapis.com/v1alpha1
+    kind: Organization
+    metadata:
+      name: datum-demo
+      annotations:
+        kubernetes.io/display-name: Datum Demo
+        kubernetes.io/description: Seeded by datum-local-cloud
+    spec:
+      type: Standard
+      contactInfo:
+        email: "${{ ankra.dlc_demo_user_email }}"
+        name: Demo User
+  membership.yaml: |
+    apiVersion: resourcemanager.miloapis.com/v1alpha1
+    kind: OrganizationMembership
+    metadata:
+      name: demo-user
+      namespace: organization-datum-demo
+    spec:
+      organizationRef:
+        name: datum-demo
+      userRef:
+        name: "${{ ankra.dlc_demo_user_id }}"
+  project.yaml: |
+    apiVersion: resourcemanager.miloapis.com/v1alpha1
+    kind: Project
+    metadata:
+      name: demo-project
+      annotations:
+        kubernetes.io/display-name: Demo Project
+        kubernetes.io/description: Seeded by datum-local-cloud
+    spec:
+      ownerRef:
+        kind: Organization
+        name: datum-demo
+  seed.sh: |
+    #!/bin/sh
+    set -eu
+    MILO=https://milo-apiserver.milo-system.svc.cluster.local:6443
+    write_kubeconfig() {
+      cat > "$1" <<KUBECONFIG
+    apiVersion: v1
+    kind: Config
+    clusters:
+      - name: milo
+        cluster:
+          server: $2
+          certificate-authority: /etc/milo-ca/ca.crt
+    users:
+      - name: admin
+        user:
+          tokenFile: /etc/milo-admin/admin-token
+    contexts:
+      - name: milo
+        context: {cluster: milo, user: admin}
+    current-context: milo
+    KUBECONFIG
+    }
+    write_kubeconfig /tmp/milo.kubeconfig "$MILO"
+    # Projects are created in an organization's control plane.
+    write_kubeconfig /tmp/milo-org.kubeconfig "$MILO/apis/resourcemanager.miloapis.com/v1alpha1/organizations/datum-demo/control-plane"
+    export KUBECONFIG=/tmp/milo.kubeconfig
+
+    retry() {
+      attempt=1
+      until "$@"; do
+        if [ "$attempt" -ge 60 ]; then echo "giving up: $*"; return 1; fi
+        attempt=$((attempt + 1)); sleep 10
+      done
+    }
+
+    echo "waiting for the Milo apiserver"
+    retry kubectl get --raw /readyz >/dev/null
+    retry kubectl wait --for=condition=Established --timeout=60s \
+      crd/users.iam.miloapis.com crd/organizations.resourcemanager.miloapis.com \
+      crd/projects.resourcemanager.miloapis.com crd/platformaccesses.iam.miloapis.com
+
+    echo "installing the controller-manager webhooks"
+    retry kubectl apply -f /webhooks/webhooks.yaml
+
+    echo "seeding the demo user, organization and access"
+    retry kubectl apply -f /seed/demo.yaml
+    retry kubectl get namespace organization-datum-demo
+    retry kubectl apply -f /seed/membership.yaml
+    retry kubectl --kubeconfig=/tmp/milo-org.kubeconfig apply -f /seed/project.yaml
+
+    echo "waiting for the controllers to reconcile"
+    retry kubectl wait --for=condition=Ready --timeout=60s -n organization-datum-demo organizationmembership/demo-user
+    retry kubectl wait --for=condition=Ready --timeout=60s project/demo-project
+    kubectl get users,platformaccesses,organizations,projects
+    kubectl get organizationmemberships -A
+    echo "seed complete"
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: milo-seed-v1
+  namespace: milo-system
+  labels:
+    app.kubernetes.io/name: milo-seed
+    app.kubernetes.io/part-of: datum-local-cloud
+spec:
+  backoffLimit: 6
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: milo-seed
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: seed
+          image: docker.io/alpine/k8s:1.37.4
+          command: ["sh", "/seed/seed.sh"]
+          env:
+            - name: HOME
+              value: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          volumeMounts:
+            - name: seed
+              mountPath: /seed
+              readOnly: true
+            - name: webhooks
+              mountPath: /webhooks
+              readOnly: true
+            - name: admin-token
+              mountPath: /etc/milo-admin
+              readOnly: true
+            - name: milo-ca
+              mountPath: /etc/milo-ca
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: seed
+          configMap:
+            name: milo-seed
+        - name: webhooks
+          configMap:
+            name: milo-webhooks
+        - name: admin-token
+          secret:
+            secretName: milo-admin-token
+        - name: milo-ca
+          secret:
+            secretName: milo-ca-bundle
+            items:
+              - key: ca.crt
+                path: ca.crt
+        - name: tmp
+          emptyDir: {}

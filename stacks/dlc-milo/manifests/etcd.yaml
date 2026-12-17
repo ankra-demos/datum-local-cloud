@@ -1,0 +1,161 @@
+# Milo's storage: a single etcd member with TLS and client-certificate
+# authentication, reachable only from the Milo apiserver pods.
+apiVersion: v1
+kind: Service
+metadata:
+  name: etcd
+  namespace: milo-system
+  labels:
+    app.kubernetes.io/name: milo-etcd
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: milo-etcd
+  ports:
+    - name: client
+      port: 2379
+      targetPort: client
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: etcd-headless
+  namespace: milo-system
+  labels:
+    app.kubernetes.io/name: milo-etcd
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: milo-etcd
+  ports:
+    - name: client
+      port: 2379
+      targetPort: client
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: etcd
+  namespace: milo-system
+  labels:
+    app.kubernetes.io/name: milo-etcd
+    app.kubernetes.io/part-of: milo-control-plane
+spec:
+  serviceName: etcd-headless
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: milo-etcd
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: milo-etcd
+        app.kubernetes.io/part-of: milo-control-plane
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: etcd
+          image: quay.io/coreos/etcd:v3.5.21
+          command:
+            - /usr/local/bin/etcd
+            - --name=etcd-0
+            - --data-dir=/var/lib/etcd/data
+            - --listen-client-urls=https://0.0.0.0:2379
+            - --advertise-client-urls=https://etcd.milo-system.svc.cluster.local:2379
+            - --listen-peer-urls=http://127.0.0.1:2380
+            - --initial-advertise-peer-urls=http://127.0.0.1:2380
+            - --initial-cluster=etcd-0=http://127.0.0.1:2380
+            - --initial-cluster-state=new
+            - --client-cert-auth=true
+            - --trusted-ca-file=/etc/etcd/tls/ca.crt
+            - --cert-file=/etc/etcd/tls/tls.crt
+            - --key-file=/etc/etcd/tls/tls.key
+            - --listen-metrics-urls=http://0.0.0.0:2381
+            - --auto-compaction-mode=periodic
+            - --auto-compaction-retention=1h
+            - --quota-backend-bytes=2147483648
+            - --snapshot-count=10000
+          ports:
+            - name: client
+              containerPort: 2379
+            - name: metrics
+              containerPort: 2381
+          startupProbe:
+            httpGet:
+              path: /health
+              port: metrics
+            periodSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            httpGet:
+              path: /health?serializable=true
+              port: metrics
+            periodSeconds: 10
+            failureThreshold: 6
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: metrics
+            periodSeconds: 10
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/etcd
+            - name: tls
+              mountPath: /etc/etcd/tls
+              readOnly: true
+      volumes:
+        - name: tls
+          secret:
+            secretName: milo-etcd-server-tls
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: local-path
+        resources:
+          requests:
+            storage: 5Gi
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: etcd
+  namespace: milo-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: milo-etcd
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: milo-apiserver
+      ports:
+        - port: 2379
+          protocol: TCP
+    - ports:
+        - port: 2381
+          protocol: TCP
