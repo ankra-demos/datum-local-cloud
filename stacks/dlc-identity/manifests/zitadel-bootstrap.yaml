@@ -159,6 +159,9 @@ data:
       echo "user $DEMO_USERNAME ($USER_ID) has the current password"
     fi
 
+    LOGIN_NAME="$(fail_unless "$(z GET "/v2/users/$USER_ID")" .user.preferredLoginName)"
+    echo "the demo user signs in as $LOGIN_NAME"
+
     kubectl create configmap zitadel-bootstrap-result --namespace zitadel \
       --from-literal=issuer="https://$HOST" \
       --from-literal=organizationId="$ORG_ID" \
@@ -167,6 +170,7 @@ data:
       --from-literal=clientId="$CLIENT_ID" \
       --from-literal=demoUserId="$USER_ID" \
       --from-literal=demoUsername="$DEMO_USERNAME" \
+      --from-literal=demoLoginName="$LOGIN_NAME" \
       --from-literal=demoEmail="$DEMO_EMAIL" \
       --dry-run=client -o yaml | kubectl apply -f -
     echo "issuer=https://$HOST projectId=$PROJECT_ID clientId=$CLIENT_ID demoUserId=$USER_ID"
@@ -174,7 +178,7 @@ data:
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: zitadel-bootstrap-v2
+  name: zitadel-bootstrap-v3
   namespace: zitadel
   labels:
     app.kubernetes.io/name: zitadel-bootstrap

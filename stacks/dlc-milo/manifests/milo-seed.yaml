@@ -69,6 +69,12 @@ data:
       - apiGroups: ["identity.miloapis.com", "notification.miloapis.com", "quota.miloapis.com"]
         resources: ["*"]
         verbs: ["get", "list", "watch"]
+      # Billing is not deployed in phase 1. Reading its (absent) types answers
+      # 404 instead of 403, which the portal takes as "none" at once instead
+      # of retrying for 15 seconds on every page.
+      - apiGroups: ["billing.miloapis.com", "stripe.billing.miloapis.com"]
+        resources: ["*"]
+        verbs: ["get", "list", "watch"]
     ---
     apiVersion: rbac.authorization.k8s.io/v1
     kind: ClusterRoleBinding
@@ -179,7 +185,7 @@ data:
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: milo-seed-v1
+  name: milo-seed-v2
   namespace: milo-system
   labels:
     app.kubernetes.io/name: milo-seed

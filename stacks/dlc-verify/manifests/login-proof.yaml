@@ -100,7 +100,7 @@ data:
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: login-proof-v4
+  name: login-proof-v6
   namespace: zitadel
   labels:
     app.kubernetes.io/name: login-proof

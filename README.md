@@ -106,8 +106,8 @@ ankra helm registries create --name zitadel --url https://charts.zitadel.com   #
 3. **Portal.** The cloud portal is the Ankra application `cloud-portal`
    (`e9e94cac-25c0-44d3-8da3-e4fff98dd322`). Its fork mounts the Secret
    `datum/milo-ca-bundle` (issued by cert-manager from the `milo-serving-ca`
-   ClusterIssuer) and sets `NODE_EXTRA_CA_CERTS`. Point it at our services and
-   roll it:
+   ClusterIssuer) and sets `NODE_EXTRA_CA_CERTS` (ankra-demos/cloud-portal#2).
+   Point it at our services and roll it:
    ```sh
    APP=e9e94cac-25c0-44d3-8da3-e4fff98dd322 D=g81aemgbu1.xcq8xpsxwg.ankra.cc
    printf '%s' "https://auth.$D" | ankra application env-secrets set $APP AUTH_OIDC_ISSUER
@@ -118,8 +118,12 @@ ankra helm registries create --name zitadel --url https://charts.zitadel.com   #
    printf '%s' "https://milo-apiserver.milo-system.svc.cluster.local:6443/graphql" | ankra application env-secrets set $APP GRAPHQL_URL
    ankra application env-secrets apply $APP
    ```
-4. **Proof.** Add the `dlc-verify` stack (see `cluster.yaml`) and apply; read
-   the Job's log:
+   The application also runs on the `datum-solution` cluster (stack
+   `datum-portals`, its own `cloud-portal-env` manifest); env secrets are
+   application-wide, so check that cluster's stack history after an apply. On
+   2026-12-17 it was not changed.
+4. **Proof.** The `dlc-verify` stack (in `cluster.yaml`) runs the sign-in end
+   to end; bump its Job name to run it again, then read the log:
    ```sh
    ankra cluster logs -l app.kubernetes.io/name=login-proof -n zitadel --cluster playground-79042e --follow=false
    ```
@@ -166,11 +170,48 @@ providers, and requires passwords of at least 16 characters.
    `datum-local-cloud:member` ClusterRoleBinding (kind `User`, name = the id),
    and an `OrganizationMembership` in `organization-<org>`.
 
+## Signing in as the demo user
+
+Open https://cloud-portal.g81aemgbu1.xcq8xpsxwg.ankra.cc, which sends the
+browser to `auth.<domain>`. The login name is `demo`; the password is the
+Ankra secret slot `dlc-demo-user-password`. Slot values are never shown by
+`ankra secrets`; a person who needs to type it reads the sealed Secret with
+`ankra cluster decrypt manifest zitadel-credentials --cluster playground-79042e`
+(prints to the terminal: do not paste it anywhere).
+
+## Proof (2026-12-17)
+
+The `dlc-verify` stack's Job `login-proof-v6` ran the browser's flow against
+the public addresses from inside the cluster:
+
+```
+GET https://cloud-portal.<domain>/login -> 302, redirect host auth.<domain>
+GET authorize -> 302, redirect https://auth.<domain>/ui/v2/login/login (auth request V2_...)
+session created with a verified password for demo (404358826746203542)
+GET callback -> 302, redirect https://cloud-portal.<domain>/account/organizations
+GET /account/organizations -> 200, contains "Datum Demo", "datum-demo"; <title>Datum - Account Organizations</title>
+GET /org/datum-demo/projects -> 200, contains "Datum Demo", "Demo Project", "demo-project"; <title>Datum - Projects</title>
+proof complete
+```
+
+The login step creates a Zitadel session with the password check and links it
+to the auth request, which is what Zitadel's login UI does when a person types
+the password; the login UI itself answers at `/ui/v2/login` ("Welcome back!").
+The portal's only logged errors during the run are the 404s of the billing API
+(not deployed).
+
 ## What works and what does not yet
 
 Works in phase 1: sign-in at the portal through our Zitadel (PKCE, JWT access
 tokens, refresh tokens), the portal's calls to Milo with the user's token, the
 organization list and the organization's project list.
+
+Found on the way: the Ankra edge in front of `*.ankra.cc` drops cookies whose
+name contains `:` (not allowed by RFC 6265), and remix-auth-oauth2 names its
+PKCE state cookie `oauth2:<uuid>`, so every callback failed with "Missing
+state on cookie.". The same request carried the cookie when sent straight to
+the pod or through Traefik. The portal fork now names the cookie
+`oauth2_<uuid>` (ankra-demos/cloud-portal#3).
 
 Not yet:
 
@@ -192,6 +233,9 @@ Not yet:
 - **zitadel-provider** (Zitadel actions server that creates Milo users on
   sign-up) is not deployed: users are added by hand (above).
 - Single replicas, no backups of etcd or the Zitadel database yet.
+- Zitadel's `iam-admin` machine user also holds `IAM_LOGIN_CLIENT` so the
+  proof Job can complete a sign-in; give the proof its own machine user with
+  only that role in phase 2.
 
 ## Next phases
 
