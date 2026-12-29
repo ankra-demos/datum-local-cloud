@@ -6,10 +6,14 @@ spec:
   template:
     spec:
       initContainers:
-        # The apiserver's static token file is built from the generated admin
-        # token at start, so the token itself only ever lives in a Secret.
-        - name: static-tokens
-          image: docker.io/library/busybox:1.37.0
+        # Builds the apiserver's two input files at start:
+        #   tokens.csv: the static admin token, which itself only lives in a
+        #     Secret (milo-admin-token, generated in the cluster);
+        #   authentication-config.yaml: Zitadel as the JWT issuer, with the
+        #     client and project ids the Zitadel bootstrap Job published in
+        #     the ConfigMap datum-cloud-oidc. The pod waits until it exists.
+        - name: render-config
+          image: docker.io/library/busybox:1.37.0@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
           command:
             - sh
             - -c
@@ -17,6 +21,34 @@ spec:
               set -eu
               umask 077
               printf '%s,admin,admin,"system:masters"\n' "$(cat /etc/milo-admin/admin-token)" > /etc/kubernetes/auth/tokens.csv
+              issuer="$(cat /etc/datum-cloud-oidc/issuer)"
+              client_id="$(cat /etc/datum-cloud-oidc/clientId)"
+              project_id="$(cat /etc/datum-cloud-oidc/projectId)"
+              case "$issuer" in https://*[!A-Za-z0-9.:/-]*|"") echo "unexpected issuer" >&2; exit 1;; https://*) ;; *) echo "unexpected issuer" >&2; exit 1;; esac
+              case "$client_id$project_id" in *[!0-9]*|"") echo "unexpected Zitadel ids" >&2; exit 1;; esac
+              cat > /etc/kubernetes/authn/authentication-config.yaml <<CONFIG
+              apiVersion: apiserver.config.k8s.io/v1
+              kind: AuthenticationConfiguration
+              jwt:
+                - issuer:
+                    url: $issuer
+                    audiences:
+                      - "$client_id"
+                      - "$project_id"
+                    audienceMatchPolicy: MatchAny
+                  claimMappings:
+                    username:
+                      claim: sub
+                      prefix: ""
+                    uid:
+                      claim: sub
+                  userValidationRules:
+                    - expression: "!user.username.startsWith('system:')"
+                      message: "username may not start with 'system:'"
+              CONFIG
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 32Mi}
           securityContext:
             runAsNonRoot: true
             runAsUser: 65534
@@ -31,13 +63,21 @@ spec:
               readOnly: true
             - name: auth-tokens
               mountPath: /etc/kubernetes/auth
+            - name: authn-config
+              mountPath: /etc/kubernetes/authn
+            - name: datum-cloud-oidc
+              mountPath: /etc/datum-cloud-oidc
+              readOnly: true
       containers:
         - name: milo-apiserver
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 1Gi}
           env:
             - name: LOG_LEVEL
               value: "2"
             - name: ETCD_SERVERS
-              value: "https://etcd.milo-system.svc.cluster.local:2379"
+              value: "https://etcd.datum-milo.svc.cluster.local:2379"
             - name: ETCD_CAFILE
               value: /etc/kubernetes/pki/etcd/ca.crt
             - name: ETCD_CERTFILE
@@ -50,8 +90,8 @@ spec:
               value: ""
             - name: AUTHENTICATION_WEBHOOK_CONFIG_FILE
               value: ""
-            # Zitadel access tokens (JWT) are validated here: see
-            # stacks/dlc-milo/manifests/milo-authentication.yaml.
+            # Zitadel access tokens (JWT) are validated with the file the
+            # render-config init container wrote.
             - name: AUTHENTICATION_CONFIG
               value: /etc/kubernetes/authn/authentication-config.yaml
             - name: TOKEN_AUTH_FILE
@@ -64,7 +104,7 @@ spec:
               value: /etc/kubernetes/pki/apiserver/ca.crt
             - name: TRACING_CONFIG_FILE
               value: ""
-            # No audit sink in phase 1; these two only need to parse.
+            # No audit sink; these two only need to parse.
             - name: AUDIT_WEBHOOK_MODE
               value: "batch"
             - name: AUDIT_WEBHOOK_INITIAL_BACKOFF
@@ -98,8 +138,12 @@ spec:
             medium: Memory
             sizeLimit: 1Mi
         - name: authn-config
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: datum-cloud-oidc
           configMap:
-            name: milo-authentication-config
+            name: datum-cloud-oidc
         - name: tls-certs
           secret:
             secretName: milo-apiserver-tls

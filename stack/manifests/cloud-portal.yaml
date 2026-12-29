@@ -1,0 +1,196 @@
+# Datum's cloud portal, the upstream image ghcr.io/datum-cloud/cloud-portal
+# v0.29.0 (Apache-2.0) pinned by digest and unmodified. It signs people in
+# through Zitadel (datum-auth.<cluster domain>) and talks to the Milo
+# apiserver inside the cluster, trusting Milo's CA via NODE_EXTRA_CA_CERTS.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cloud-portal-state-cookie-shim
+  namespace: datum-portal
+data:
+  # WORKAROUND, loaded with NODE_OPTIONS=--require. The portal's OAuth library
+  # (remix-auth-oauth2) names its sign-in state cookie "oauth2:<uuid>". Some
+  # proxies, including the edge in front of Ankra's *.ankra.cc preview
+  # domains, drop cookies whose name contains ":", and sign-in then fails with
+  # "Missing state on cookie.". This renames such cookies to "oauth2_<uuid>"
+  # as they are sent; the library reads back every cookie whose name starts
+  # with "oauth2", so nothing else changes. It touches Set-Cookie names only.
+  state-cookie-shim.cjs: |
+    'use strict';
+    const http = require('node:http');
+
+    function renameCookie(value) {
+      if (typeof value !== 'string') return value;
+      const separator = value.indexOf('=');
+      if (separator <= 0) return value;
+      const name = value.slice(0, separator);
+      return name.includes(':') ? name.replace(/:/g, '_') + value.slice(separator) : value;
+    }
+
+    function renameHeaderValue(name, value) {
+      if (typeof name !== 'string' || name.toLowerCase() !== 'set-cookie') return value;
+      return Array.isArray(value) ? value.map(renameCookie) : renameCookie(value);
+    }
+
+    const prototype = http.ServerResponse.prototype;
+    const setHeader = prototype.setHeader;
+    prototype.setHeader = function (name, value) {
+      return setHeader.call(this, name, renameHeaderValue(name, value));
+    };
+    if (typeof prototype.appendHeader === 'function') {
+      const appendHeader = prototype.appendHeader;
+      prototype.appendHeader = function (name, value) {
+        return appendHeader.call(this, name, renameHeaderValue(name, value));
+      };
+    }
+    const writeHead = prototype.writeHead;
+    prototype.writeHead = function (statusCode, ...rest) {
+      const headersIndex = typeof rest[0] === 'string' ? 1 : 0;
+      const headers = rest[headersIndex];
+      if (Array.isArray(headers)) {
+        for (let index = 0; index + 1 < headers.length; index += 2) {
+          headers[index + 1] = renameHeaderValue(headers[index], headers[index + 1]);
+        }
+      } else if (headers && typeof headers === 'object') {
+        for (const key of Object.keys(headers)) {
+          headers[key] = renameHeaderValue(key, headers[key]);
+        }
+      }
+      return writeHead.call(this, statusCode, ...rest);
+    };
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cloud-portal
+  namespace: datum-portal
+  labels:
+    app.kubernetes.io/name: cloud-portal
+    app.kubernetes.io/part-of: datum-cloud
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cloud-portal
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: cloud-portal
+        app.kubernetes.io/part-of: datum-cloud
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: cloud-portal
+          image: ghcr.io/datum-cloud/cloud-portal:v0.29.0@sha256:4842b7409b527ec1fefb28968134ef106f5bfeb64b74c892422737b5a2f52643
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            - name: APP_URL
+              value: https://datum.${{ ankra.cluster_domain }}
+            - name: API_URL
+              value: https://milo-apiserver.datum-milo.svc.cluster.local:6443
+            - name: GRAPHQL_URL
+              value: https://milo-apiserver.datum-milo.svc.cluster.local:6443/graphql
+            - name: AUTH_OIDC_ISSUER
+              valueFrom:
+                configMapKeyRef: {name: datum-cloud-oidc, key: issuer}
+            - name: AUTH_OIDC_CLIENT_ID
+              valueFrom:
+                configMapKeyRef: {name: datum-cloud-oidc, key: clientId}
+            - name: AUTH_ZITADEL_PROJECT_ID
+              valueFrom:
+                configMapKeyRef: {name: datum-cloud-oidc, key: projectId}
+            - name: AUTH_OIDC_POST_LOGOUT_REDIRECT_URI
+              value: https://datum.${{ ankra.cluster_domain }}/login
+            - name: SESSION_SECRET
+              valueFrom:
+                secretKeyRef: {name: cloud-portal-session, key: SESSION_SECRET}
+            # Required by the portal in production mode; the demo has no
+            # HelpScout account, so these are inert placeholders.
+            - name: HELPSCOUT_BEACON_ID
+              value: none
+            - name: HELPSCOUT_SECRET_KEY
+              value: none
+            - name: NODE_EXTRA_CA_CERTS
+              value: /etc/milo-ca/ca.crt
+            - name: NODE_OPTIONS
+              value: --require /opt/datum-cloud/state-cookie-shim.cjs
+          readinessProbe:
+            httpGet: {path: /login, port: http}
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: http}
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: {cpu: 50m, memory: 192Mi}
+            limits: {memory: 768Mi}
+          volumeMounts:
+            - {name: milo-ca, mountPath: /etc/milo-ca, readOnly: true}
+            - {name: shim, mountPath: /opt/datum-cloud, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: milo-ca
+          configMap:
+            name: milo-ca
+        - name: shim
+          configMap:
+            name: cloud-portal-state-cookie-shim
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cloud-portal
+  namespace: datum-portal
+  labels:
+    app.kubernetes.io/name: cloud-portal
+spec:
+  selector:
+    app.kubernetes.io/name: cloud-portal
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: cloud-portal
+  namespace: datum-portal
+  annotations:
+    cert-manager.io/cluster-issuer: ${{ ankra.cluster_issuer }}
+    # On Ankra Cloud clusters the address is served through Ankra's edge,
+    # which also gives it an IPv4 address. Other clusters ignore it.
+    external-dns.alpha.kubernetes.io/webhook-ankra-cloud-proxied: "true"
+spec:
+  ingressClassName: ${{ ankra.ingress_class }}
+  tls:
+    - hosts: ["datum.${{ ankra.cluster_domain }}"]
+      secretName: cloud-portal-tls
+  rules:
+    - host: datum.${{ ankra.cluster_domain }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: cloud-portal
+                port: {name: http}

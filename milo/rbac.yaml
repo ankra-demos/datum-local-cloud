@@ -1,7 +1,8 @@
 # Host-cluster permissions of the Milo controller-manager. Upstream's test
 # overlay binds the full controller ClusterRole (read on every resource,
-# Secrets included) to this ServiceAccount; on a shared cluster it only gets
-# what it uses here: ProjectControlPlane objects and its own pod's annotation.
+# Secrets included) to this ServiceAccount. Here Milo is its own infra cluster,
+# so on the host it only gets what it uses: its own pod's annotation, in its
+# own namespace. Nothing cluster-scoped.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -9,31 +10,6 @@ metadata:
   labels:
     app.kubernetes.io/name: milo-controller-manager
     app.kubernetes.io/part-of: milo-control-plane
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: datum-local-cloud:milo-controller-manager
-rules:
-  - apiGroups: ["infrastructure.miloapis.com"]
-    resources: ["projectcontrolplanes"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  - apiGroups: ["infrastructure.miloapis.com"]
-    resources: ["projectcontrolplanes/status"]
-    verbs: ["get", "update", "patch"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  name: datum-local-cloud:milo-controller-manager
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: datum-local-cloud:milo-controller-manager
-subjects:
-  - kind: ServiceAccount
-    name: milo-controller-manager
-    namespace: milo-system
 ---
 # The leader marks its own pod with a deletion cost.
 apiVersion: rbac.authorization.k8s.io/v1
@@ -56,4 +32,4 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: milo-controller-manager
-    namespace: milo-system
+    namespace: datum-milo

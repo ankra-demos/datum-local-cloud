@@ -1,0 +1,134 @@
+# Zitadel's database: one plain PostgreSQL 17 StatefulSet, so the stack needs
+# no database operator. It has no public address; the NetworkPolicy admits
+# Zitadel's own pods only, and connections are TLS (self-signed, sslmode
+# require). Single replica, no backups: this is a demo.
+apiVersion: v1
+kind: Service
+metadata:
+  name: datum-postgres
+  namespace: datum-identity
+  labels:
+    app.kubernetes.io/name: datum-postgres
+    app.kubernetes.io/part-of: datum-cloud
+spec:
+  selector:
+    app.kubernetes.io/name: datum-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: datum-postgres
+  namespace: datum-identity
+  labels:
+    app.kubernetes.io/name: datum-postgres
+    app.kubernetes.io/part-of: datum-cloud
+spec:
+  serviceName: datum-postgres
+  # Demo data goes with the stack: removing it deletes the volume too.
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Delete
+    whenScaled: Retain
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: datum-postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: datum-postgres
+        app.kubernetes.io/part-of: datum-cloud
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: docker.io/library/postgres:17.7-alpine@sha256:bb377b7239d2774ac8cc76f481596ce96c5a6b5e9d141f6d0a0ee371a6e7c0f2
+          args:
+            - -c
+            - ssl=on
+            - -c
+            - ssl_cert_file=/etc/postgres-tls/tls.crt
+            - -c
+            - ssl_key_file=/etc/postgres-tls/tls.key
+            - -c
+            - max_connections=50
+            - -c
+            - shared_buffers=64MB
+          env:
+            - name: POSTGRES_DB
+              value: zitadel
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef: {name: datum-postgres-credentials, key: username}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: datum-postgres-credentials, key: password}
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - name: postgres
+              containerPort: 5432
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -h 127.0.0.1 -U \"$POSTGRES_USER\" -d zitadel"]
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -h 127.0.0.1 -U \"$POSTGRES_USER\" -d zitadel"]
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 512Mi}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+            - {name: tls, mountPath: /etc/postgres-tls, readOnly: true}
+            - {name: run, mountPath: /var/run/postgresql}
+      volumes:
+        - name: tls
+          secret:
+            secretName: datum-postgres-tls
+            defaultMode: 0440
+        - name: run
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 2Gi
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: datum-postgres
+  namespace: datum-identity
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: datum-postgres
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: zitadel
+      ports:
+        - port: 5432
+          protocol: TCP

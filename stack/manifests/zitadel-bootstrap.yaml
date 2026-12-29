@@ -1,62 +1,27 @@
-# Configures the Zitadel instance for the Datum cloud portal, through
-# Zitadel's API as the iam-admin machine user the chart's setup job created:
+# Configures Zitadel for the Datum cloud portal, through Zitadel's API as the
+# iam-admin machine user the chart's setup job created:
 #
 #   project "datum-cloud" with the OIDC application "cloud-portal"
 #     (public client, PKCE, JWT access tokens, refresh tokens)
-#   human user "demo" with a verified email and the generated password
-#   the IAM_LOGIN_CLIENT role for iam-admin (used by the login-proof Job)
+#   human user "demo" with a verified email and the installer's password
 #
-# It records the ids it ended up with in the ConfigMap zitadel-bootstrap-result
-# (none of them is secret). Safe to run again; it converges instead of
-# duplicating. Change the Job's name (zitadel-bootstrap-vN) when its spec
+# It publishes the ids Zitadel assigned (none is secret) as the ConfigMap
+# datum-cloud-oidc in datum-identity, datum-milo and datum-portal. Safe to run
+# again: it finds what exists instead of duplicating, and sets the demo user's
+# password to the current input. Change the Job's name (-vN) when its spec
 # changes: a Job's pod template cannot be updated in place.
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: zitadel-bootstrap
-  namespace: zitadel
-automountServiceAccountToken: false
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: zitadel-bootstrap
-  namespace: zitadel
-rules:
-  - apiGroups: [""]
-    resources: ["configmaps"]
-    verbs: ["create"]
-  - apiGroups: [""]
-    resources: ["configmaps"]
-    resourceNames: ["zitadel-bootstrap-result"]
-    verbs: ["get", "update", "patch"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: zitadel-bootstrap
-  namespace: zitadel
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: zitadel-bootstrap
-subjects:
-  - kind: ServiceAccount
-    name: zitadel-bootstrap
-    namespace: zitadel
----
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: zitadel-bootstrap
-  namespace: zitadel
+  namespace: datum-identity
 data:
   bootstrap.sh: |
     #!/bin/sh
     set -eu
-    API=http://zitadel.zitadel.svc.cluster.local:8080
-    HOST="auth.${DOMAIN}"
-    PORTAL="https://cloud-portal.${DOMAIN}"
+    API=http://datum-cloud-zitadel.datum-identity.svc.cluster.local:8080
+    HOST="datum-auth.${DOMAIN}"
+    PORTAL="https://datum.${DOMAIN}"
     umask 077
     printf 'Authorization: Bearer %s\n' "$(cat /zitadel/pat/pat)" > /tmp/authorization
 
@@ -86,17 +51,6 @@ data:
 
     ORG_ID="$(fail_unless "$(z GET /management/v1/orgs/me)" .org.id)"
     echo "organization $ORG_ID"
-
-    # iam-admin also acts as a login client (the role Zitadel's login UI
-    # holds), so the login-proof Job can complete a sign-in the way that UI
-    # does: a password-checked session linked to the OIDC auth request.
-    SELF_ID="$(fail_unless "$(z GET /auth/v1/users/me)" .user.id)"
-    MEMBER="$(z PUT "/admin/v1/members/$SELF_ID" '{"roles":["IAM_OWNER","IAM_LOGIN_CLIENT"]}')"
-    if printf '%s' "$MEMBER" | jq -e '.code? // empty' >/dev/null 2>&1 \
-      && ! printf '%s' "$MEMBER" | grep -q "No changes"; then
-      echo "setting the instance roles of iam-admin failed: $MEMBER" >&2; exit 1
-    fi
-    echo "iam-admin holds IAM_OWNER and IAM_LOGIN_CLIENT"
 
     PROJECT_ID="$(z POST /management/v1/projects/_search \
       '{"queries":[{"nameQuery":{"name":"datum-cloud","method":"TEXT_QUERY_METHOD_EQUALS"}}]}' \
@@ -138,7 +92,10 @@ data:
       echo "application $APP_ID is up to date"
     fi
 
-    PASSWORD_FILE=/zitadel/credentials/demo-password
+    PASSWORD_FILE=/zitadel/credentials/password
+    if [ "$(tr -d '\n' < "$PASSWORD_FILE" | wc -c)" -lt 12 ]; then
+      echo "the demo password is shorter than 12 characters; install again with a longer one" >&2; exit 1
+    fi
     USER_ID="$(z POST /v2/users \
       "$(jq -nc --arg u "$DEMO_USERNAME" '{queries:[{userNameQuery:{userName:$u, method:"TEXT_QUERY_METHOD_EQUALS"}}]}')" \
       | jq -r '.result[0].userId // empty')"
@@ -162,27 +119,38 @@ data:
     LOGIN_NAME="$(fail_unless "$(z GET "/v2/users/$USER_ID")" .user.preferredLoginName)"
     echo "the demo user signs in as $LOGIN_NAME"
 
-    kubectl create configmap zitadel-bootstrap-result --namespace zitadel \
-      --from-literal=issuer="https://$HOST" \
-      --from-literal=organizationId="$ORG_ID" \
-      --from-literal=projectId="$PROJECT_ID" \
-      --from-literal=applicationId="$APP_ID" \
-      --from-literal=clientId="$CLIENT_ID" \
-      --from-literal=demoUserId="$USER_ID" \
-      --from-literal=demoUsername="$DEMO_USERNAME" \
-      --from-literal=demoLoginName="$LOGIN_NAME" \
-      --from-literal=demoEmail="$DEMO_EMAIL" \
-      --dry-run=client -o yaml | kubectl apply -f -
+    # The ids are not secret. Milo's authentication config, the seed and the
+    # portal read them from this ConfigMap, so nothing is copied by hand.
+    for namespace in datum-identity datum-milo datum-portal; do
+      # Owned by the namespace's datum-cloud-install marker, which Ankra
+      # deletes with the stack: a reinstall never sees these ids again.
+      owner_uid="$(kubectl get configmap datum-cloud-install -n "$namespace" -o jsonpath='{.metadata.uid}')"
+      [ -n "$owner_uid" ] || { echo "no datum-cloud-install marker in $namespace yet" >&2; exit 1; }
+      kubectl create configmap datum-cloud-oidc --namespace "$namespace" \
+        --from-literal=issuer="https://$HOST" \
+        --from-literal=organizationId="$ORG_ID" \
+        --from-literal=projectId="$PROJECT_ID" \
+        --from-literal=applicationId="$APP_ID" \
+        --from-literal=clientId="$CLIENT_ID" \
+        --from-literal=demoUserId="$USER_ID" \
+        --from-literal=demoUsername="$DEMO_USERNAME" \
+        --from-literal=demoLoginName="$LOGIN_NAME" \
+        --from-literal=demoEmail="$DEMO_EMAIL" \
+        --dry-run=client -o json \
+        | jq --arg uid "$owner_uid" '.metadata.ownerReferences = [{apiVersion: "v1", kind: "ConfigMap", name: "datum-cloud-install", uid: $uid}]' \
+        | kubectl apply -f - >/dev/null
+      echo "published datum-cloud-oidc in $namespace"
+    done
     echo "issuer=https://$HOST projectId=$PROJECT_ID clientId=$CLIENT_ID demoUserId=$USER_ID"
 ---
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: zitadel-bootstrap-v3
-  namespace: zitadel
+  name: zitadel-bootstrap-v1
+  namespace: datum-identity
   labels:
     app.kubernetes.io/name: zitadel-bootstrap
-    app.kubernetes.io/part-of: datum-local-cloud
+    app.kubernetes.io/part-of: datum-cloud
 spec:
   backoffLimit: 10
   template:
@@ -201,52 +169,43 @@ spec:
           type: RuntimeDefault
       containers:
         - name: bootstrap
-          image: docker.io/alpine/k8s:1.37.4
+          image: docker.io/alpine/k8s:1.37.4@sha256:cab28545efcaa712d0493994d01040683f625ee4db65aa43c37d8e666a65a887
           command: ["sh", "/scripts/bootstrap.sh"]
           env:
             - name: HOME
               value: /tmp
             - name: DOMAIN
-              value: "${{ ankra.dlc_domain }}"
+              value: "${{ ankra.cluster_domain }}"
             - name: DEMO_USERNAME
               value: demo
             - name: DEMO_EMAIL
-              value: "demo@datum-local.example"
+              value: demo@datum-cloud.example
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
           resources:
-            requests:
-              cpu: 20m
-              memory: 32Mi
-            limits:
-              memory: 128Mi
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 128Mi}
           volumeMounts:
-            - name: scripts
-              mountPath: /scripts
-              readOnly: true
-            - name: pat
-              mountPath: /zitadel/pat
-              readOnly: true
-            - name: credentials
-              mountPath: /zitadel/credentials
-              readOnly: true
-            - name: tmp
-              mountPath: /tmp
+            - {name: scripts, mountPath: /scripts, readOnly: true}
+            - {name: pat, mountPath: /zitadel/pat, readOnly: true}
+            - {name: credentials, mountPath: /zitadel/credentials, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
       volumes:
         - name: scripts
           configMap:
             name: zitadel-bootstrap
+        # Written by the chart's setup job; the pod waits until it exists.
         - name: pat
           secret:
             secretName: iam-admin-pat
         - name: credentials
           secret:
-            secretName: zitadel-bootstrap-credentials
+            secretName: datum-cloud-demo-password
             items:
-              - key: demo-password
-                path: demo-password
+              - {key: password, path: password}
         - name: tmp
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 16Mi
