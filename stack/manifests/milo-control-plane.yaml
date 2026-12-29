@@ -6,13 +6,13 @@ metadata:
     app.kubernetes.io/name: milo-controller-manager
     app.kubernetes.io/part-of: milo-control-plane
   name: milo-controller-manager
-  namespace: milo-system
+  namespace: datum-milo
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: milo-controller-manager-leader-pod
-  namespace: milo-system
+  namespace: datum-milo
 rules:
 - apiGroups:
   - ""
@@ -23,36 +23,10 @@ rules:
   - patch
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: datum-local-cloud:milo-controller-manager
-rules:
-- apiGroups:
-  - infrastructure.miloapis.com
-  resources:
-  - projectcontrolplanes
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
-- apiGroups:
-  - infrastructure.miloapis.com
-  resources:
-  - projectcontrolplanes/status
-  verbs:
-  - get
-  - update
-  - patch
----
-apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: milo-controller-manager-leader-pod
-  namespace: milo-system
+  namespace: datum-milo
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
@@ -60,20 +34,7 @@ roleRef:
 subjects:
 - kind: ServiceAccount
   name: milo-controller-manager
-  namespace: milo-system
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  name: datum-local-cloud:milo-controller-manager
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: datum-local-cloud:milo-controller-manager
-subjects:
-- kind: ServiceAccount
-  name: milo-controller-manager
-  namespace: milo-system
+  namespace: datum-milo
 ---
 apiVersion: v1
 kind: Service
@@ -81,7 +42,7 @@ metadata:
   labels:
     app: milo-apiserver
   name: milo-apiserver
-  namespace: milo-system
+  namespace: datum-milo
 spec:
   ports:
   - name: https
@@ -98,7 +59,7 @@ metadata:
   labels:
     app: milo-controller-manager
   name: milo-controller-manager
-  namespace: milo-system
+  namespace: datum-milo
 spec:
   ports:
   - name: https
@@ -117,7 +78,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: milo-apiserver
-  namespace: milo-system
+  namespace: datum-milo
 spec:
   replicas: 1
   selector:
@@ -202,7 +163,7 @@ spec:
         - name: LOG_LEVEL
           value: "2"
         - name: ETCD_SERVERS
-          value: https://etcd.milo-system.svc.cluster.local:2379
+          value: https://etcd.datum-milo.svc.cluster.local:2379
         - name: ETCD_CAFILE
           value: /etc/kubernetes/pki/etcd/ca.crt
         - name: ETCD_CERTFILE
@@ -319,7 +280,7 @@ spec:
               containerName: milo-apiserver
               divisor: "1"
               resource: limits.memory
-        image: ghcr.io/milo-os/milo:v0.43.0
+        image: ghcr.io/milo-os/milo:v0.43.0@sha256:00bb0f7c70596d9b0facb276c596100b9cc7061c3249b13dbc4d1f01f505908c
         imagePullPolicy: IfNotPresent
         livenessProbe:
           failureThreshold: 8
@@ -351,8 +312,8 @@ spec:
             cpu: "1"
             memory: 1Gi
           requests:
-            cpu: 200m
-            memory: 512Mi
+            cpu: 100m
+            memory: 256Mi
         startupProbe:
           failureThreshold: 30
           httpGet:
@@ -390,8 +351,39 @@ spec:
           set -eu
           umask 077
           printf '%s,admin,admin,"system:masters"\n' "$(cat /etc/milo-admin/admin-token)" > /etc/kubernetes/auth/tokens.csv
-        image: docker.io/library/busybox:1.37.0
-        name: static-tokens
+          issuer="$(cat /etc/datum-cloud-oidc/issuer)"
+          client_id="$(cat /etc/datum-cloud-oidc/clientId)"
+          project_id="$(cat /etc/datum-cloud-oidc/projectId)"
+          case "$issuer" in https://*[!A-Za-z0-9.:/-]*|"") echo "unexpected issuer" >&2; exit 1;; https://*) ;; *) echo "unexpected issuer" >&2; exit 1;; esac
+          case "$client_id$project_id" in *[!0-9]*|"") echo "unexpected Zitadel ids" >&2; exit 1;; esac
+          cat > /etc/kubernetes/authn/authentication-config.yaml <<CONFIG
+          apiVersion: apiserver.config.k8s.io/v1
+          kind: AuthenticationConfiguration
+          jwt:
+            - issuer:
+                url: $issuer
+                audiences:
+                  - "$client_id"
+                  - "$project_id"
+                audienceMatchPolicy: MatchAny
+              claimMappings:
+                username:
+                  claim: sub
+                  prefix: ""
+                uid:
+                  claim: sub
+              userValidationRules:
+                - expression: "!user.username.startsWith('system:')"
+                  message: "username may not start with 'system:'"
+          CONFIG
+        image: docker.io/library/busybox:1.37.0@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+        name: render-config
+        resources:
+          limits:
+            memory: 32Mi
+          requests:
+            cpu: 10m
+            memory: 16Mi
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:
@@ -407,6 +399,11 @@ spec:
           readOnly: true
         - mountPath: /etc/kubernetes/auth
           name: auth-tokens
+        - mountPath: /etc/kubernetes/authn
+          name: authn-config
+        - mountPath: /etc/datum-cloud-oidc
+          name: datum-cloud-oidc
+          readOnly: true
       restartPolicy: Always
       schedulerName: default-scheduler
       securityContext:
@@ -423,9 +420,13 @@ spec:
           medium: Memory
           sizeLimit: 1Mi
         name: auth-tokens
-      - configMap:
-          name: milo-authentication-config
+      - emptyDir:
+          medium: Memory
+          sizeLimit: 1Mi
         name: authn-config
+      - configMap:
+          name: datum-cloud-oidc
+        name: datum-cloud-oidc
       - name: tls-certs
         secret:
           secretName: milo-apiserver-tls
@@ -443,7 +444,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: milo-controller-manager
-  namespace: milo-system
+  namespace: datum-milo
 spec:
   replicas: 1
   selector:
@@ -500,6 +501,8 @@ spec:
         env:
         - name: LOG_LEVEL
           value: "2"
+        - name: INFRA_CLUSTER_KUBECONFIG
+          value: /etc/kubernetes/config/kubeconfig
         - name: CONTROL_PLANE_SCOPE
           value: core
         - name: KUBECONFIG
@@ -524,8 +527,6 @@ spec:
               fieldPath: metadata.namespace
         - name: LOGGING_FORMAT
           value: json
-        - name: INFRA_CLUSTER_KUBECONFIG
-          value: '-'
         - name: CERT_DIR
           value: /etc/kubernetes/pki/webhook
         - name: TLS_CERT_FILE
@@ -550,7 +551,7 @@ spec:
               containerName: milo-controller-manager
               divisor: "1"
               resource: limits.memory
-        image: ghcr.io/milo-os/milo:v0.43.0
+        image: ghcr.io/milo-os/milo:v0.43.0@sha256:00bb0f7c70596d9b0facb276c596100b9cc7061c3249b13dbc4d1f01f505908c
         imagePullPolicy: IfNotPresent
         livenessProbe:
           failureThreshold: 8
@@ -581,8 +582,8 @@ spec:
             cpu: "1"
             memory: 512Mi
           requests:
-            cpu: 100m
-            memory: 128Mi
+            cpu: 50m
+            memory: 96Mi
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:
@@ -593,6 +594,7 @@ spec:
           runAsNonRoot: true
           runAsUser: 65534
         startupProbe:
+          failureThreshold: 90
           httpGet:
             path: /healthz
             port: https
@@ -610,6 +612,54 @@ spec:
         - mountPath: /etc/kubernetes/pki/webhook
           name: webhook-certs
           readOnly: true
+      initContainers:
+      - command:
+        - sh
+        - -c
+        - |
+          set -eu
+          export KUBECONFIG=/etc/kubernetes/config/kubeconfig
+          until kubectl get --raw /readyz >/dev/null 2>&1; do
+            echo "waiting for the Milo apiserver"; sleep 10
+          done
+          kubectl apply --server-side --field-manager=datum-cloud -f /infra-crd/projectcontrolplanes.yaml
+          kubectl wait --for=condition=Established --timeout=120s \
+            customresourcedefinition/projectcontrolplanes.infrastructure.miloapis.com
+        env:
+        - name: HOME
+          value: /tmp
+        image: docker.io/alpine/k8s:1.37.4@sha256:cab28545efcaa712d0493994d01040683f625ee4db65aa43c37d8e666a65a887
+        name: install-infra-crd
+        resources:
+          limits:
+            memory: 128Mi
+          requests:
+            cpu: 10m
+            memory: 32Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+          runAsGroup: 65534
+          runAsNonRoot: true
+          runAsUser: 65534
+        volumeMounts:
+        - mountPath: /etc/kubernetes/config
+          name: kubeconfig
+          readOnly: true
+        - mountPath: /etc/milo-admin
+          name: admin-token
+          readOnly: true
+        - mountPath: /etc/kubernetes/pki/webhook
+          name: webhook-certs
+          readOnly: true
+        - mountPath: /infra-crd
+          name: infra-crd
+          readOnly: true
+        - mountPath: /tmp
+          name: wait-tmp
       restartPolicy: Always
       serviceAccountName: milo-controller-manager
       terminationGracePeriodSeconds: 60
@@ -622,6 +672,12 @@ spec:
         topologyKey: topology.kubernetes.io/zone
         whenUnsatisfiable: ScheduleAnyway
       volumes:
+      - configMap:
+          name: milo-infra-crd
+        name: infra-crd
+      - emptyDir:
+          sizeLimit: 16Mi
+        name: wait-tmp
       - configMap:
           name: milo-controller-manager-kubeconfig
         name: kubeconfig
@@ -636,7 +692,7 @@ apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
   name: milo-apiserver
-  namespace: milo-system
+  namespace: datum-milo
 spec:
   maxUnavailable: 20%
   selector:
@@ -647,7 +703,7 @@ apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
   name: milo-controller-manager
-  namespace: milo-system
+  namespace: datum-milo
 spec:
   maxUnavailable: 1
   selector:
@@ -655,13 +711,13 @@ spec:
       app.kubernetes.io/name: milo-controller-manager
       app.kubernetes.io/part-of: milo-control-plane
 ---
-# Only the cloud portal (namespace datum) and Milo's own components reach the
+# Only the cloud portal (namespace datum-portal) and Milo's own components reach the
 # Milo apiserver; it has no Ingress and no public address.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: milo-apiserver
-  namespace: milo-system
+  namespace: datum-milo
 spec:
   podSelector:
     matchLabels:
@@ -671,10 +727,10 @@ spec:
     - from:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: milo-system
+              kubernetes.io/metadata.name: datum-milo
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: datum
+              kubernetes.io/metadata.name: datum-portal
       ports:
         - port: 6443
           protocol: TCP

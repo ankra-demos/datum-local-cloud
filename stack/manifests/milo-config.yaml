@@ -1,0 +1,26 @@
+# How the Milo controller-manager reaches the Milo apiserver: the serving CA
+# (from its own certificate Secret) and the generated admin token.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: milo-controller-manager-kubeconfig
+  namespace: datum-milo
+data:
+  kubeconfig: |
+    apiVersion: v1
+    kind: Config
+    clusters:
+      - name: milo
+        cluster:
+          server: https://milo-apiserver.datum-milo.svc.cluster.local:6443
+          certificate-authority: /etc/kubernetes/pki/webhook/ca.crt
+    users:
+      - name: controller-manager
+        user:
+          tokenFile: /etc/milo-admin/admin-token
+    contexts:
+      - name: milo
+        context:
+          cluster: milo
+          user: controller-manager
+    current-context: milo

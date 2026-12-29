@@ -1,0 +1,156 @@
+# Zitadel, the demo's identity provider: chart zitadel/zitadel 10.5.0, images
+# v4.20.8 pinned by digest. Public at datum-auth.<cluster domain>; TLS ends in
+# front of Traefik, and Zitadel speaks h2c on 8080 behind it.
+image:
+  tag: v4.20.8@sha256:0e7230f53b34ae65a846ab77eddf7c9ec804715de44076f133a09933b7b2659d
+
+replicaCount: 1
+
+zitadel:
+  masterkeySecretName: zitadel-masterkey
+
+  configmapConfig:
+    ExternalDomain: datum-auth.${{ ankra.cluster_domain }}
+    ExternalPort: 443
+    ExternalSecure: true
+    TLS:
+      Enabled: false
+
+    Log:
+      Level: info
+      Formatter:
+        Format: json
+
+    Database:
+      Postgres:
+        Host: datum-postgres
+        Port: 5432
+        Database: zitadel
+        MaxOpenConns: 10
+        MaxIdleConns: 5
+        MaxConnLifetime: 30m
+        MaxConnIdleTime: 5m
+        User:
+          Username: zitadel
+          SSL:
+            Mode: require
+
+    # No self sign-up, no external identity providers, and a length-only
+    # password rule.
+    DefaultInstance:
+      LoginPolicy:
+        AllowRegister: false
+        AllowExternalIDP: false
+        AllowUsernamePassword: true
+      PasswordComplexityPolicy:
+        MinLength: 12
+        HasLowercase: false
+        HasUppercase: false
+        HasNumber: false
+        HasSymbol: false
+
+    FirstInstance:
+      InstanceName: Datum Cloud Demo
+      DefaultLanguage: en
+      Org:
+        Name: Datum Cloud Demo
+        Human:
+          UserName: zitadel-admin
+          FirstName: Zitadel
+          LastName: Admin
+          PasswordChangeRequired: false
+          Email:
+            Address: zitadel-admin@datum-cloud.example
+            Verified: true
+        Machine:
+          Machine:
+            Username: iam-admin
+            Name: IAM Admin
+          MachineKey:
+            Type: 1
+            ExpirationDate: "2029-01-01T00:00:00Z"
+          Pat:
+            ExpirationDate: "2029-01-01T00:00:00Z"
+
+# The database and its owner already exist (the datum-postgres StatefulSet),
+# so Zitadel runs `init zitadel` only.
+initJob:
+  command: zitadel
+  # The jobs wait for the generated Secrets and the database on a first
+  # install, so they get longer than the chart's 5 minutes.
+  activeDeadlineSeconds: 1800
+  backoffLimit: 10
+
+setupJob:
+  activeDeadlineSeconds: 1800
+  backoffLimit: 10
+
+env:
+  - name: ZITADEL_DATABASE_POSTGRES_USER_PASSWORD
+    valueFrom:
+      secretKeyRef:
+        name: datum-postgres-credentials
+        key: password
+  - name: ZITADEL_FIRSTINSTANCE_ORG_HUMAN_PASSWORD
+    valueFrom:
+      secretKeyRef:
+        name: zitadel-admin-password
+        key: password
+
+tools:
+  kubectl:
+    image:
+      repository: alpine/k8s
+      tag: "1.37.4@sha256:cab28545efcaa712d0493994d01040683f625ee4db65aa43c37d8e666a65a887"
+  wait4x:
+    image:
+      repository: wait4x/wait4x
+      tag: "3.6@sha256:bec7ac18547781d854562c3729d3195c3880116d6758c49fdf4573ad58805f14"
+
+ingress:
+  enabled: true
+  className: ${{ ankra.ingress_class }}
+  annotations:
+    cert-manager.io/cluster-issuer: ${{ ankra.cluster_issuer }}
+    # On Ankra Cloud clusters the address is served through Ankra's edge,
+    # which also gives it an IPv4 address. Other clusters ignore it.
+    external-dns.alpha.kubernetes.io/webhook-ankra-cloud-proxied: "true"
+  hosts:
+    - host: datum-auth.${{ ankra.cluster_domain }}
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - hosts:
+        - datum-auth.${{ ankra.cluster_domain }}
+      secretName: datum-auth-tls
+
+login:
+  enabled: true
+  image:
+    tag: v4.20.8@sha256:6989aaa09a30fb17e453e5b6fa011661308728eebe02562202f57ba0f008d7c2
+  ingress:
+    enabled: true
+    className: ${{ ankra.ingress_class }}
+    # The certificate is requested once, by the main Zitadel Ingress.
+    annotations:
+      external-dns.alpha.kubernetes.io/webhook-ankra-cloud-proxied: "true"
+    hosts:
+      - host: datum-auth.${{ ankra.cluster_domain }}
+        paths:
+          - path: /ui/v2/login
+            pathType: Prefix
+    tls:
+      - hosts:
+          - datum-auth.${{ ankra.cluster_domain }}
+        secretName: datum-auth-tls
+  resources:
+    requests: {cpu: 20m, memory: 96Mi}
+    limits: {memory: 384Mi}
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 192Mi
+  limits:
+    memory: 768Mi

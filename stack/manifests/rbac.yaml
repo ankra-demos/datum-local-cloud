@@ -1,0 +1,187 @@
+# Namespaced permissions of the two setup Jobs, both running in datum-identity:
+#
+#   datum-cloud-credentials  creates the generated Secrets once (never reads
+#                            any Secret except its own CA, never updates one)
+#   zitadel-bootstrap        publishes the ids Zitadel assigned (not secret)
+#                            as the ConfigMap datum-cloud-oidc
+#
+# Kubernetes cannot limit "create" to named objects, so create is granted on
+# the kind and get/update only on the names each Job writes.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: datum-cloud-credentials
+  namespace: datum-identity
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: zitadel-bootstrap
+  namespace: datum-identity
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: datum-cloud-credentials
+  namespace: datum-identity
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["zitadel-masterkey", "zitadel-admin-password", "datum-postgres-credentials", "datum-postgres-tls"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: datum-cloud-credentials
+  namespace: datum-milo
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["milo-admin-token", "milo-serving-ca", "milo-etcd-ca", "milo-apiserver-tls", "milo-controller-manager-tls", "milo-etcd-server-tls", "milo-etcd-client-tls"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["milo-ca"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: datum-cloud-credentials
+  namespace: datum-portal
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["cloud-portal-session"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["milo-ca"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: datum-cloud-credentials
+  namespace: datum-identity
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: datum-cloud-credentials}
+subjects:
+  - {kind: ServiceAccount, name: datum-cloud-credentials, namespace: datum-identity}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: datum-cloud-credentials
+  namespace: datum-milo
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: datum-cloud-credentials}
+subjects:
+  - {kind: ServiceAccount, name: datum-cloud-credentials, namespace: datum-identity}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: datum-cloud-credentials
+  namespace: datum-portal
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: datum-cloud-credentials}
+subjects:
+  - {kind: ServiceAccount, name: datum-cloud-credentials, namespace: datum-identity}
+---
+# zitadel-bootstrap writes datum-cloud-oidc in each namespace that reads it.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: zitadel-bootstrap
+  namespace: datum-identity
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["datum-cloud-oidc"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["datum-cloud-install"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: zitadel-bootstrap
+  namespace: datum-milo
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["datum-cloud-oidc"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["datum-cloud-install"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: zitadel-bootstrap
+  namespace: datum-portal
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["datum-cloud-oidc"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["datum-cloud-install"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: zitadel-bootstrap
+  namespace: datum-identity
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: zitadel-bootstrap}
+subjects:
+  - {kind: ServiceAccount, name: zitadel-bootstrap, namespace: datum-identity}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: zitadel-bootstrap
+  namespace: datum-milo
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: zitadel-bootstrap}
+subjects:
+  - {kind: ServiceAccount, name: zitadel-bootstrap, namespace: datum-identity}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: zitadel-bootstrap
+  namespace: datum-portal
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: zitadel-bootstrap}
+subjects:
+  - {kind: ServiceAccount, name: zitadel-bootstrap, namespace: datum-identity}

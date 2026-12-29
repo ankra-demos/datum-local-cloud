@@ -1,0 +1,33 @@
+# One marker per namespace, owned by Ankra: removing the stack deletes them.
+# The ConfigMaps the setup Jobs publish (datum-cloud-oidc) name the marker of
+# their namespace as their owner, so Kubernetes deletes them with the stack and
+# a later install never starts from the Zitadel ids of an earlier one.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: datum-cloud-install
+  namespace: datum-identity
+  labels:
+    app.kubernetes.io/part-of: datum-cloud
+data:
+  purpose: Owner of the objects the datum-cloud setup Jobs publish in this namespace.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: datum-cloud-install
+  namespace: datum-milo
+  labels:
+    app.kubernetes.io/part-of: datum-cloud
+data:
+  purpose: Owner of the objects the datum-cloud setup Jobs publish in this namespace.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: datum-cloud-install
+  namespace: datum-portal
+  labels:
+    app.kubernetes.io/part-of: datum-cloud
+data:
+  purpose: Owner of the objects the datum-cloud setup Jobs publish in this namespace.

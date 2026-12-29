@@ -1,0 +1,23 @@
+# The three namespaces of the Datum cloud demo: the only cluster-scoped objects
+# this stack creates. Milo's own cluster-scoped objects (its CRDs, webhooks and
+# ProjectControlPlane records) live inside Milo, in this stack's etcd.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: datum-identity
+  labels:
+    app.kubernetes.io/part-of: datum-cloud
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: datum-milo
+  labels:
+    app.kubernetes.io/part-of: datum-cloud
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: datum-portal
+  labels:
+    app.kubernetes.io/part-of: datum-cloud

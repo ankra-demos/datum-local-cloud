@@ -1,6 +1,7 @@
 # Seeds Milo with what the cloud portal needs to show something: the demo user
-# (named after its Zitadel user id), its platform access, an organization with
-# the user as a member, and a project in that organization.
+# (named after its Zitadel user id, read from the ConfigMap datum-cloud-oidc),
+# its platform access, an organization with the user as a member, and a
+# project in that organization.
 #
 # The Job talks to the Milo apiserver only (never the host cluster's), as the
 # Milo admin, and is safe to run again. Change the Job's name (milo-seed-vN)
@@ -9,7 +10,7 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: milo-seed
-  namespace: milo-system
+  namespace: datum-milo
 data:
   demo.yaml: |
     apiVersion: v1
@@ -24,38 +25,39 @@ data:
     metadata:
       name: admin
     spec:
-      email: admin@milo.datum-local.example
+      email: admin@milo.datum-cloud.example
       givenName: Milo
       familyName: Admin
     ---
     apiVersion: iam.miloapis.com/v1alpha1
     kind: User
     metadata:
-      name: "${{ ankra.dlc_demo_user_id }}"
+      name: "${DEMO_USER_ID}"
       annotations:
         onboarding/completedAt: "2026-12-17T00:00:00Z"
     spec:
-      email: "${{ ankra.dlc_demo_user_email }}"
+      email: "${DEMO_EMAIL}"
       givenName: Demo
       familyName: User
     ---
     apiVersion: iam.miloapis.com/v1alpha1
     kind: PlatformAccess
     metadata:
-      name: "${{ ankra.dlc_demo_user_id }}"
+      name: "${DEMO_USER_ID}"
     spec:
       userRef:
-        name: "${{ ankra.dlc_demo_user_id }}"
+        name: "${DEMO_USER_ID}"
       state: Approved
-      reason: Datum local cloud demo user
+      reason: Datum cloud demo user
     ---
-    # Phase 1 authorizes with Kubernetes RBAC (Datum runs an OpenFGA webhook
-    # instead). Members of this binding read the platform's users,
-    # organizations and projects and manage organizations and projects.
+    # This demo authorizes with Kubernetes RBAC (Datum's own platform uses an
+    # OpenFGA webhook instead). Members of this binding read every user,
+    # organization and project on the platform, and manage organizations and
+    # projects: there is no per-organization isolation.
     apiVersion: rbac.authorization.k8s.io/v1
     kind: ClusterRole
     metadata:
-      name: datum-local-cloud:member
+      name: datum-cloud:member
     rules:
       - apiGroups: ["iam.miloapis.com"]
         resources: ["users", "userpreferences", "userinvitations", "platformaccesses"]
@@ -69,7 +71,7 @@ data:
       - apiGroups: ["identity.miloapis.com", "notification.miloapis.com", "quota.miloapis.com"]
         resources: ["*"]
         verbs: ["get", "list", "watch"]
-      # Billing is not deployed in phase 1. Reading its (absent) types answers
+      # Billing is not deployed. Reading its (absent) types answers
       # 404 instead of 403, which the portal takes as "none" at once instead
       # of retrying for 15 seconds on every page.
       - apiGroups: ["billing.miloapis.com", "stripe.billing.miloapis.com"]
@@ -79,15 +81,15 @@ data:
     apiVersion: rbac.authorization.k8s.io/v1
     kind: ClusterRoleBinding
     metadata:
-      name: datum-local-cloud:member:demo
+      name: datum-cloud:member:demo
     roleRef:
       apiGroup: rbac.authorization.k8s.io
       kind: ClusterRole
-      name: datum-local-cloud:member
+      name: datum-cloud:member
     subjects:
       - apiGroup: rbac.authorization.k8s.io
         kind: User
-        name: "${{ ankra.dlc_demo_user_id }}"
+        name: "${DEMO_USER_ID}"
     ---
     apiVersion: resourcemanager.miloapis.com/v1alpha1
     kind: Organization
@@ -95,11 +97,11 @@ data:
       name: datum-demo
       annotations:
         kubernetes.io/display-name: Datum Demo
-        kubernetes.io/description: Seeded by datum-local-cloud
+        kubernetes.io/description: Seeded by the datum-cloud demo stack
     spec:
       type: Standard
       contactInfo:
-        email: "${{ ankra.dlc_demo_user_email }}"
+        email: "${DEMO_EMAIL}"
         name: Demo User
   membership.yaml: |
     apiVersion: resourcemanager.miloapis.com/v1alpha1
@@ -111,7 +113,7 @@ data:
       organizationRef:
         name: datum-demo
       userRef:
-        name: "${{ ankra.dlc_demo_user_id }}"
+        name: "${DEMO_USER_ID}"
   project.yaml: |
     apiVersion: resourcemanager.miloapis.com/v1alpha1
     kind: Project
@@ -119,7 +121,7 @@ data:
       name: demo-project
       annotations:
         kubernetes.io/display-name: Demo Project
-        kubernetes.io/description: Seeded by datum-local-cloud
+        kubernetes.io/description: Seeded by the datum-cloud demo stack
     spec:
       ownerRef:
         kind: Organization
@@ -127,7 +129,7 @@ data:
   seed.sh: |
     #!/bin/sh
     set -eu
-    MILO=https://milo-apiserver.milo-system.svc.cluster.local:6443
+    MILO=https://milo-apiserver.datum-milo.svc.cluster.local:6443
     write_kubeconfig() {
       cat > "$1" <<KUBECONFIG
     apiVersion: v1
@@ -147,6 +149,10 @@ data:
     current-context: milo
     KUBECONFIG
     }
+    case "$DEMO_USER_ID" in *[!0-9]*|"") echo "unexpected demo user id" >&2; exit 1;; esac
+    for file in demo.yaml membership.yaml project.yaml; do
+      envsubst '$DEMO_USER_ID $DEMO_EMAIL' < "/seed/$file" > "/tmp/$file"
+    done
     write_kubeconfig /tmp/milo.kubeconfig "$MILO"
     # Projects are created in an organization's control plane.
     write_kubeconfig /tmp/milo-org.kubeconfig "$MILO/apis/resourcemanager.miloapis.com/v1alpha1/organizations/datum-demo/control-plane"
@@ -170,10 +176,10 @@ data:
     retry kubectl apply -f /webhooks/webhooks.yaml
 
     echo "seeding the demo user, organization and access"
-    retry kubectl apply -f /seed/demo.yaml
+    retry kubectl apply -f /tmp/demo.yaml
     retry kubectl get namespace organization-datum-demo
-    retry kubectl apply -f /seed/membership.yaml
-    retry kubectl --kubeconfig=/tmp/milo-org.kubeconfig apply -f /seed/project.yaml
+    retry kubectl apply -f /tmp/membership.yaml
+    retry kubectl --kubeconfig=/tmp/milo-org.kubeconfig apply -f /tmp/project.yaml
 
     echo "waiting for the controllers to reconcile"
     retry kubectl wait --for=condition=Ready --timeout=60s -n organization-datum-demo organizationmembership/demo-user
@@ -185,11 +191,11 @@ data:
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: milo-seed-v2
-  namespace: milo-system
+  name: milo-seed-v1
+  namespace: datum-milo
   labels:
     app.kubernetes.io/name: milo-seed
-    app.kubernetes.io/part-of: datum-local-cloud
+    app.kubernetes.io/part-of: datum-cloud
 spec:
   backoffLimit: 6
   template:
@@ -207,11 +213,17 @@ spec:
           type: RuntimeDefault
       containers:
         - name: seed
-          image: docker.io/alpine/k8s:1.37.4
+          image: docker.io/alpine/k8s:1.37.4@sha256:cab28545efcaa712d0493994d01040683f625ee4db65aa43c37d8e666a65a887
           command: ["sh", "/seed/seed.sh"]
           env:
             - name: HOME
               value: /tmp
+            - name: DEMO_USER_ID
+              valueFrom:
+                configMapKeyRef: {name: datum-cloud-oidc, key: demoUserId}
+            - name: DEMO_EMAIL
+              valueFrom:
+                configMapKeyRef: {name: datum-cloud-oidc, key: demoEmail}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -249,10 +261,7 @@ spec:
           secret:
             secretName: milo-admin-token
         - name: milo-ca
-          secret:
-            secretName: milo-ca-bundle
-            items:
-              - key: ca.crt
-                path: ca.crt
+          configMap:
+            name: milo-ca
         - name: tmp
           emptyDir: {}

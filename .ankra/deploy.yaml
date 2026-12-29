@@ -1,0 +1,11 @@
+apiVersion: ankra.io/v1
+kind: Deploy
+metadata:
+  name: datum-cloud
+  description: Datum's cloud portal with its own Zitadel sign-in and Milo control plane. A demo setup, not an official Datum release.
+spec:
+  url: https://datum.${{ ankra.cluster_domain }}
+  profile:
+    organisation: datum
+    id: b006210d-ca7e-48aa-98ad-76af5def1599
+    version: 5
